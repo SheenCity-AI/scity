@@ -75,6 +75,14 @@ class SpaceService:
                 db.flush()
             return user.id
 
+    def mark_login(self, user_id: int, tenant: str = "") -> None:
+        """记下这个人登录了：老师分组时据此知道谁已经打开过平台。"""
+        with self._sessions.begin() as db:
+            user = db.get(User, user_id)
+            user.last_login_at = utcnow()
+            if tenant:
+                user.tenant = tenant
+
     def display_name(self, user_id: int) -> str:
         with self._sessions() as db:
             return db.get(User, user_id).display_name

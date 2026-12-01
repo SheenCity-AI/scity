@@ -128,6 +128,11 @@ class ExtendBody(BaseModel):
     minutes: int
 
 
+class TeamBody(BaseModel):
+    student: int
+    team: str | None = None
+
+
 class MajorBody(BaseModel):
     major_id: int
 
@@ -191,6 +196,7 @@ def create_app(settings, sessions, spaces: SpaceService, wallets: WalletService,
         user_id = demo.enroll(who.open_id) if settings.demo_enroll else spaces.ensure_user(who.open_id)
         if who.name and not spaces.display_name(user_id):
             spaces.set_display_name(user_id, who.name)
+        spaces.mark_login(user_id, getattr(settings, "feishu_tenant", ""))
         response.set_cookie(COOKIE, sign_session(user_id, settings.web_secret), max_age=SESSION_TTL,
                             httponly=True, secure=True, samesite="lax", path="/")
         log.info("login user=%s flow=%s", user_id, body.flow)
@@ -344,6 +350,22 @@ def create_app(settings, sessions, spaces: SpaceService, wallets: WalletService,
     @app.post("/api/workspaces/{workspace_id}/game/extend")
     def game_extend(workspace_id: int, body: ExtendBody, user_id: int = Depends(current_user)) -> dict:
         return act(user_id, workspace_id, lambda game_id, ctx: games.extend(game_id, ctx, body.minutes))
+
+    @app.get("/api/workspaces/{workspace_id}/game/roster")
+    def game_roster(workspace_id: int, user_id: int = Depends(current_user)) -> dict:
+        """老师分组：班里的学生、谁打开过平台、各组成员。"""
+        ctx, game_id = game_of(user_id, workspace_id)
+        if game_id is None:
+            raise HTTPException(404, "这个课题还没有开局")
+        try:
+            return games.roster(game_id, ctx)
+        except GameError as exc:
+            raise HTTPException(403, str(exc)) from exc
+
+    @app.post("/api/workspaces/{workspace_id}/game/team")
+    def game_team(workspace_id: int, body: TeamBody, user_id: int = Depends(current_user)) -> dict:
+        log.info("team move teacher=%s workspace=%s student=%s to=%s", user_id, workspace_id, body.student, body.team)
+        return act(user_id, workspace_id, lambda game_id, ctx: games.set_team(game_id, ctx, body.student, body.team))
 
     @app.post("/api/workspaces/{workspace_id}/game/record")
     def game_record(workspace_id: int, body: PayloadBody, user_id: int = Depends(current_user)) -> dict:

@@ -38,6 +38,8 @@ class User(Base):
     feishu_open_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     display_name: Mapped[str] = mapped_column(String(64), default="")
     major_id: Mapped[int | None] = mapped_column(ForeignKey("major.id"), nullable=True)  # 本人的专业（含层次）；知识图以它为中心分圈
+    tenant: Mapped[str] = mapped_column(String(64), default="")  # 从哪个飞书企业登录的（以后做公开应用时，一所学校一个企业）
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # 最近一次登录；空着表示名单里有、本人还没打开过
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 

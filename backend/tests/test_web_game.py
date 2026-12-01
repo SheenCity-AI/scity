@@ -136,3 +136,32 @@ def test_talk_needs_a_role_player_and_respects_the_platform_spend_cap(sessions, 
         client = TestClient(app, base_url="https://testserver")
         client.cookies.set("scity_session", sign_session(user, SECRET))
         assert client.post(f"/api/workspaces/{ws}/game/talk", json={"text": "你好"}).status_code == code
+
+
+def test_teacher_sees_who_logged_in_and_moves_students_between_teams(site, spaces, sessions):
+    from scity.models import User
+    late = spaces.ensure_user("ou_late")  # 名单里有、本人还没打开过
+    spaces.add_member(late, spaces.context(site.teacher, site.ws).space_id, "student")
+    with sessions.begin() as db:
+        db.get(User, late).last_login_at = None
+    spaces.mark_login(site.a, "光辉城市")
+    with sessions() as db:
+        assert db.get(User, site.a).tenant == "光辉城市"
+    assert site.as_a.get(f"{site.url}/roster").status_code == 403  # 学生看不到
+    roster = site.as_teacher.get(f"{site.url}/roster").json()
+    who = {p["id"]: p for p in roster["students"]}
+    assert who[site.a]["team"] == "第1组" and who[late]["team"] is None and not who[late]["logged_in"] and who[site.a]["logged_in"]
+    assert [t["name"] for t in roster["teams"]] == ["第1组", "第2组"] and roster["started"] is False
+
+    version = site.as_teacher.get(site.url).json()["version"]
+    assert site.as_teacher.post(f"{site.url}/team", json={"student": late, "team": "第2组"}).status_code == 200
+    assert site.as_teacher.post(f"{site.url}/team", json={"student": site.a, "team": "第2组"}).status_code == 200
+    roster = site.as_teacher.get(f"{site.url}/roster").json()
+    assert sorted(next(t for t in roster["teams"] if t["name"] == "第2组")["members"]) == sorted([site.c, late, site.a])
+    assert site.as_a.get(site.url).json()["team"] == "第2组" and site.as_a.get(site.url).json()["version"] > version
+    assert site.as_teacher.post(f"{site.url}/team", json={"student": site.a, "team": None}).status_code == 200
+    assert site.as_a.get(site.url).json()["team"] is None
+    # 规则：学生不能自己换组；不能放进不存在的组；不能把老师当学生
+    assert site.as_c.post(f"{site.url}/team", json={"student": site.c, "team": "第1组"}).status_code == 409
+    assert "没有这个组" in site.as_teacher.post(f"{site.url}/team", json={"student": site.c, "team": "第9组"}).json()["detail"]
+    assert "不是这个班的学生" in site.as_teacher.post(f"{site.url}/team", json={"student": site.teacher, "team": "第1组"}).json()["detail"]

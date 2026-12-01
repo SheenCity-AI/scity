@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from .course import GameState, Stage, TeamInfo
-from .models import Decision, Game, GameEvent, KnowledgeMark, Team, TeamMember, UploadedFile, utcnow
+from .models import Decision, Game, GameEvent, KnowledgeMark, Membership, Team, TeamMember, UploadedFile, User, utcnow
 from .spaces import Context, resolve_context
 
 
@@ -226,6 +226,53 @@ class GameService:
             game.stage_deadline += timedelta(minutes=minutes)
             db.add(GameEvent(game_id=game.id, kind="extend", stage=stage.key, payload={"minutes": minutes},
                              user_id=ctx.user_id))
+            game.version += 1
+
+    # ---------- 老师分组 ----------
+
+    def roster(self, game_id: int, ctx: Context) -> dict:
+        """老师分组用：班里的学生（谁打开过平台）、各组现在的成员。"""
+        with self._sessions() as db:
+            game, ctx = self._load(db, game_id, ctx)
+            self._require_teacher(ctx)
+            people = db.execute(select(User.id, User.display_name, User.last_login_at).join(
+                Membership, Membership.user_id == User.id).where(
+                Membership.space_id == ctx.space_id, Membership.role == "student", Membership.active).order_by(User.id)).all()
+            teams = db.scalars(select(Team).where(Team.game_id == game.id).order_by(Team.id)).all()
+            seats = {m.user_id: m.team_id for m in db.scalars(select(TeamMember).where(TeamMember.game_id == game.id))}
+            names = {t.id: t.name for t in teams}
+            return {"students": [{"id": uid, "name": name or f"（还没登录过的学生 {uid}）", "logged_in": seen is not None,
+                                  "team": names.get(seats.get(uid))} for uid, name, seen in people],
+                    "teams": [{"name": t.name, "company": t.company, "npc": t.npc,
+                               "members": [u for u, tid in seats.items() if tid == t.id]} for t in teams],
+                    "started": game.stage is not None or game.finished_at is not None,
+                    "locked": game.archived_at is not None or game.finished_at is not None}
+
+    def set_team(self, game_id: int, ctx: Context, user_id: int, team: str | None) -> None:
+        """老师把一个学生放进某一组，或者移出（team 为空）。课已经开始也可以换：以后交的算新组的，已经交过的留在原组。"""
+        with self._sessions.begin() as db:
+            game, ctx, course, stages = self._mutable(db, game_id, ctx)
+            self._require_teacher(ctx)
+            member = db.scalar(select(Membership).where(Membership.space_id == ctx.space_id, Membership.user_id == user_id,
+                                                        Membership.role == "student", Membership.active))
+            if member is None:
+                raise GameError("这个人不是这个班的学生")
+            target = None
+            if team:
+                target = db.scalar(select(Team).where(Team.game_id == game.id, Team.name == team))
+                if target is None or target.npc:
+                    raise GameError("没有这个组，或者这是系统对手")
+            seat = db.scalar(select(TeamMember).where(TeamMember.game_id == game.id, TeamMember.user_id == user_id))
+            before = db.get(Team, seat.team_id).name if seat else None
+            if (seat and target and seat.team_id == target.id) or (seat is None and target is None):
+                return
+            if seat is not None:
+                db.delete(seat)
+                db.flush()
+            if target is not None:
+                db.add(TeamMember(game_id=game.id, team_id=target.id, user_id=user_id))
+            db.add(GameEvent(game_id=game.id, kind="team", stage=game.stage or "", user_id=ctx.user_id,
+                             payload={"student": user_id, "from": before, "to": team or None}))
             game.version += 1
 
     def record(self, game_id: int, ctx: Context, payload: dict) -> None:

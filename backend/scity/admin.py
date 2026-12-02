@@ -10,7 +10,8 @@
   {"school": "学校名", "class": "班级名", "course": {"name": "课题名", "ref": "课程包@版本"},
    "teachers": [{"open_id": "ou_…", "name": "姓名"}], "students": [{"user_id": 3}],
    "subsidy": {"points": 3000, "expires": "2027-01-31"}}
-人用飞书 open_id 或平台用户编号指定；subsidy 可以不写。补贴由学校出，到期日当天（北京时间）结束后作废。
+人用飞书 open_id 或平台用户编号指定；teachers、students 至少写一样（可以只补老师，也可以先开班、学生以后补）。
+subsidy 可以不写；写了就给名单里的老师和学生都发（老师也要用助手），同一个课题每人只发一次。补贴由学校出，到期日当天（北京时间）结束后作废。
 
 开局格式：
   {"workspace": 1, "seed": "试玩-第1场",
@@ -55,8 +56,8 @@ def _check(sessions: sessionmaker, spec: dict) -> None:
     if not isinstance(spec.get("course"), dict) or not spec["course"].get("name"):
         raise ValueError("名单缺少 course.name")
     people = spec.get("teachers", []) + spec.get("students", [])
-    if not spec.get("students"):
-        raise ValueError("名单里没有学生")
+    if not people:
+        raise ValueError("名单里没有人：teachers 和 students 至少写一样")
     with sessions() as db:
         for person in people:
             if "user_id" in person:
@@ -98,14 +99,14 @@ def open_course(sessions: sessionmaker, spaces: SpaceService, wallets: WalletSer
         return ids
 
     teachers = enroll(spec.get("teachers", []), "teacher")
-    students = enroll(spec["students"], "student")
+    students = enroll(spec.get("students", []), "student")
     granted = 0
     subsidy = spec.get("subsidy")
     if subsidy:
         # 到期日按北京时间当天结束，换成库里用的 UTC 是当天 16:00
         expires = datetime.strptime(subsidy["expires"], "%Y-%m-%d").replace(hour=16)
         ref = f"course-{workspace}"
-        for user_id in students:
+        for user_id in dict.fromkeys(teachers + students):  # 老师也发：开课以后老师同样要用助手
             if not wallets.has_grant(user_id, ref):
                 wallets.grant(subsidy["points"], ref, user_id=user_id, space_id=school, expires_at=expires)
                 granted += 1

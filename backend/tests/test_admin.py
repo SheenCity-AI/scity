@@ -24,8 +24,8 @@ def test_open_course_builds_space_roles_workspace_and_subsidy(sessions, spaces, 
     assert spaces.context(s1, result.workspace_id).role == "student"
     assert [(w.name, w.category) for w in spaces.workspaces(s2)] == [("城市开发全过程沙盘", "learning")]
     assert wallets.view(spaces.context(s1, None)).subsidy == 3000
-    assert wallets.view(spaces.context(teacher, None)).subsidy == 0
-    assert (result.teachers, result.students, result.granted) == (1, 2, 2)
+    assert wallets.view(spaces.context(teacher, None)).subsidy == 3000  # 老师也发：12-02 海口测试老师的助手提示“点数用完”
+    assert (result.teachers, result.students, result.granted) == (1, 2, 3)
     with sessions() as db:
         assert db.scalar(select(User.display_name).where(User.id == s1)) == "林晓"
         from scity.models import Wallet
@@ -38,11 +38,28 @@ def test_open_course_can_be_rerun_to_add_people_without_paying_twice(sessions, s
     more = dict(SPEC, students=SPEC["students"] + [{"open_id": "ou_s3"}])
     second = open_course(sessions, spaces, wallets, more)
     assert (second.class_id, second.workspace_id) == (first.class_id, first.workspace_id)
-    assert (second.students, second.granted) == (3, 1)
+    assert (second.students, second.granted) == (3, 1)  # 老师和前两位学生不再重复发
     for open_id in ("ou_s1", "ou_s3"):
         assert wallets.view(spaces.context(spaces.ensure_user(open_id), None)).subsidy == 3000
     with sessions() as db:
-        assert db.scalar(select(func.count()).select_from(LedgerEntry).where(LedgerEntry.kind == "grant")) == 3
+        assert db.scalar(select(func.count()).select_from(LedgerEntry).where(LedgerEntry.kind == "grant")) == 4
+
+
+def test_roster_with_only_teachers_adds_them_and_pays_once(sessions, spaces, wallets):
+    first = open_course(sessions, spaces, wallets, SPEC)
+    late = {k: v for k, v in SPEC.items() if k != "students"} | {"teachers": [{"open_id": "ou_t2", "name": "尚老师"}]}
+    second = open_course(sessions, spaces, wallets, late)  # 老师晚到：名单里只有老师，补进已有的班
+    t2 = spaces.ensure_user("ou_t2")
+    assert second.class_id == first.class_id and (second.teachers, second.students, second.granted) == (1, 0, 1)
+    assert spaces.context(t2, first.workspace_id).role == "teacher" and wallets.view(spaces.context(t2, None)).subsidy == 3000
+    # 已经手工发过这个课题补贴的（12-02 班 13 上的 19 号就是这样），再补一次名单也不重复发
+    assert open_course(sessions, spaces, wallets, late).granted == 0
+    # 新班先只有老师也可以开；名单一个人都没有就拒绝
+    only = dict(late, **{"class": "二班"})
+    assert open_course(sessions, spaces, wallets, only).students == 0
+    with pytest.raises(ValueError, match="名单里没有人"):
+        open_course(sessions, spaces, wallets, dict(late, teachers=[], **{"class": "三班"}))
+    assert spaces.find_space("class", "三班", first.school_id) is None
 
 
 def test_second_course_in_same_class_reuses_people_and_adds_a_workspace(sessions, spaces, wallets):
@@ -72,7 +89,7 @@ def test_command_line_opens_course_and_lists(tmp_path, monkeypatch, capsys, data
     roster = tmp_path / "roster.json"
     roster.write_text(json.dumps(SPEC, ensure_ascii=False), encoding="utf-8")
     main(["open-course", str(roster)])
-    assert "老师 1 人，学生 2 人，新发补贴 2 人" in capsys.readouterr().out
+    assert "老师 1 人，学生 2 人，新发补贴 3 人" in capsys.readouterr().out
     main(["spaces"])
     out = capsys.readouterr().out
     assert "甲学校" in out and "建筑学 2026 级 1 班" in out and "城市开发全过程沙盘" in out and "sandbox@0.1" in out

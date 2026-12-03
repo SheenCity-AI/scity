@@ -151,6 +151,9 @@ class GameService:
             elif e.kind == "talk" and e.payload.get("team") in names.values():
                 state.talks.setdefault(e.stage, {}).setdefault(e.payload["team"], []).append(
                     {"q": e.payload["q"], "a": e.payload["a"]})
+            elif e.kind == "reject" and e.payload.get("team") in names.values():
+                state.rejected.setdefault(e.stage, {}).setdefault(e.payload["team"], []).append(
+                    {"answer": e.payload.get("answer") or {}, "error": e.payload.get("error", "")})
         if opened:
             until = game.finished_at or self._now()
             state.spent[opened[0]] = state.spent.get(opened[0], 0.0) + max(0.0, (until - opened[1]).total_seconds() / 60)
@@ -333,9 +336,17 @@ class GameService:
             try:
                 payload = course.validate(stage.key, payload, self._state(db, game), team.name)
             except ValueError as exc:
-                raise GameError(str(exc)) from exc
-            db.add(Decision(game_id=game.id, team_id=team.id, stage=stage.key, payload=payload, user_id=ctx.user_id))
-            game.version += 1
+                # 被拦下的提交也记一笔：课程可以据此给出渐进的提示（如错满几次给顺序），老师也能看出卡在哪
+                error = str(exc)
+                db.add(GameEvent(game_id=game.id, kind="reject", stage=stage.key, user_id=ctx.user_id,
+                                 payload={"team": team.name, "error": error[:500], "answer": payload if isinstance(payload, dict) else {}}))
+                game.version += 1
+            else:
+                error = None
+                db.add(Decision(game_id=game.id, team_id=team.id, stage=stage.key, payload=payload, user_id=ctx.user_id))
+                game.version += 1
+        if error is not None:
+            raise GameError(error)
 
     # ---------- 学生上传文件 ----------
 

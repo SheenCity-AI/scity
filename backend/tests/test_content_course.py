@@ -117,6 +117,12 @@ def test_a_whole_course_runs_from_files_alone(room):
                            ({"主要问题": ["太暗", "太吵", "没人管"]}, "最多选 2 项"), ({"选的地方": "很" * 31}, "最多 30 字")):
         with pytest.raises(GameError, match=message):
             room.submit(room.a, {**SURVEY, **wrong})
+    with room.games._sessions() as db:  # 被拦下的提交也记下来（课程可据此渐进提示），但不算交了
+        from scity.models import Game
+        state = room.games._state(db, db.get(Game, room.game))
+    tries = state.rejected["n02"]["第1组"]
+    assert len(tries) == 6 and tries[0] == {"answer": {}, "error": "请填“选的地方”"} and tries[2]["answer"]["面积"] == 80
+    assert "n02" not in state.decisions
     room.submit(room.a, SURVEY)
     room.submit(room.b, {**SURVEY, "面积": 15.5, "照片链接": " https://example.com/p "})  # 同组另一个人改：以最后一次为准
     mine = room.view(room.a)["course"]["page"]["form"]

@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
-from .chat import CAP_REACHED, refusal
+from .chat import CAP_REACHED, SCHOOL_CAP_REACHED, refusal
 from .demo import DemoEnrollment
 from .game import GameError, GameService
 from .grades import to_xlsx
@@ -33,7 +33,7 @@ from .knowledge import KnowledgeMap
 from .models import MAJOR_LEVELS
 from .personas import persona_for
 from .spaces import Context, NotMember, SpaceService, WorkspaceArchived
-from .wallet import SpendCapReached, WalletService, WalletView
+from .wallet import SchoolCapReached, SpendCapReached, WalletService, WalletView
 
 log = logging.getLogger("scity.web")
 
@@ -129,6 +129,10 @@ class PayloadBody(BaseModel):
 
 class ExtendBody(BaseModel):
     minutes: int
+
+
+class UndoBody(BaseModel):
+    version: int
 
 
 class ClaimBody(BaseModel):
@@ -375,6 +379,12 @@ def create_app(settings, sessions, spaces: SpaceService, wallets: WalletService,
     def game_advance(workspace_id: int, user_id: int = Depends(current_user)) -> dict:
         return act(user_id, workspace_id, lambda game_id, ctx: games.advance(game_id, ctx))
 
+    @app.post("/api/workspaces/{workspace_id}/game/undo")
+    def game_undo(workspace_id: int, body: UndoBody, user_id: int = Depends(current_user)) -> dict:
+        """老师撤回误点的“下一步”。"""
+        log.info("game undo teacher=%s workspace=%s", user_id, workspace_id)
+        return act(user_id, workspace_id, lambda game_id, ctx: games.undo(game_id, ctx, body.version))
+
     @app.post("/api/workspaces/{workspace_id}/game/extend")
     def game_extend(workspace_id: int, body: ExtendBody, user_id: int = Depends(current_user)) -> dict:
         return act(user_id, workspace_id, lambda game_id, ctx: games.extend(game_id, ctx, body.minutes))
@@ -483,6 +493,11 @@ def create_app(settings, sessions, spaces: SpaceService, wallets: WalletService,
             wallets.check_spend_cap(settings.spend_cap_yuan)
         except SpendCapReached as exc:
             raise HTTPException(402, CAP_REACHED) from exc
+        try:
+            wallets.check_school_cap(ctx)
+        except SchoolCapReached as exc:
+            log.error("school_cap_reached user=%s %s", user_id, exc)
+            raise HTTPException(402, SCHOOL_CAP_REACHED) from exc
         ref = f"talk-{uuid4().hex}"
         async with talk_locks[game_id]:
             started = time.monotonic()

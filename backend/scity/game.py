@@ -51,8 +51,9 @@ def _iso(moment: datetime | None) -> str | None:
 class _Snapshot:
     """一局在某个版本号下的样子，以及已经算好的课程内容。版本号一变就整个换掉。"""
 
-    def __init__(self, game: Game, state: GameState, at: datetime):
+    def __init__(self, game: Game, state: GameState, at: datetime, undo: str | None):
         self.game, self.state, self.at = game, state, at
+        self.undo = undo  # 老师现在能撤回到哪个阶段（空字符串是回到还没开始），不能撤回是 None
         self.pages: dict[tuple[str | None, str], tuple[int, str]] = {}  # (组, 身份) → (阶段开了几分钟, 课程内容的 JSON)
 
     def state_at(self, now: datetime) -> GameState:
@@ -173,12 +174,18 @@ class GameService:
         elapsed = (self._now() - game.stage_opened_at).total_seconds() / 60 if game.stage_opened_at else 0.0
         state = GameState(seed=game.seed, stage=game.stage, stage_minutes=elapsed, finished=game.finished_at is not None,
                           teams=[TeamInfo(t.name, t.company, t.npc, tuple(members[t.id])) for t in teams])
+        events = db.scalars(select(GameEvent).where(GameEvent.game_id == game.id).order_by(GameEvent.id)).all()
+        gone_events, gone_decisions = self._undone(events)
         for d in db.scalars(select(Decision).where(Decision.game_id == game.id).order_by(Decision.id)):
+            if d.id in gone_decisions:
+                continue
             state.decisions.setdefault(d.stage, {})[names[d.team_id]] = d.payload
             state._history.setdefault((d.stage, names[d.team_id]), []).append(d.payload)
             (state.defaulted.add if d.user_id is None else state.defaulted.discard)((d.stage, names[d.team_id]))
         opened = None  # (阶段, 开启时间)：到下一个阶段开启为止，算这个阶段上了多久
-        for e in db.scalars(select(GameEvent).where(GameEvent.game_id == game.id).order_by(GameEvent.id)):
+        for e in events:
+            if e.id in gone_events:
+                continue
             if e.kind == "open":
                 if opened:
                     state.spent[opened[0]] = state.spent.get(opened[0], 0.0) + max(0.0, (e.created_at - opened[1]).total_seconds() / 60)
@@ -199,6 +206,12 @@ class GameService:
         return state
 
     @staticmethod
+    def _undone(events) -> tuple[set[int], set[int]]:
+        """老师撤回过的步骤产生的记录：（事件编号，系统代填的编号）。记录都留着，只是不再算数。"""
+        undos = [e.payload for e in events if e.kind == "undo"]
+        return {i for u in undos for i in u["events"]}, {i for u in undos for i in u["decisions"]}
+
+    @staticmethod
     def _required(course, stage: Stage, state: GameState) -> list[str]:
         """这个阶段要等哪些组提交。默认是全部学生组；课程插件可以用 required_teams 缩小范围。"""
         custom = getattr(course, "required_teams", None)
@@ -209,9 +222,10 @@ class GameService:
         if ctx.role != "teacher":
             raise GameError("只有老师可以做这个操作")
 
-    def _close(self, db: Session, game: Game, course, stage: Stage, ctx: Context) -> None:
-        """关闭当前阶段：先检查能不能结束，再给没交的组代填默认选项，最后让课程插件算结果。"""
-        now = self._now()
+    def _close(self, db: Session, game: Game, course, stage: Stage, ctx: Context) -> tuple[list[int], list[int]]:
+        """关闭当前阶段：先检查能不能结束，再给没交的组代填默认选项，最后让课程插件算结果。
+        返回产生的记录（事件编号，代填编号），撤回时用。"""
+        now, filled = self._now(), []
         state = self._state(db, game)
         teams = {t.name: t for t in db.scalars(select(Team).where(Team.game_id == game.id))}
         if stage.form:
@@ -225,13 +239,18 @@ class GameService:
                 if team.name not in state.decisions.get(stage.key, {}):
                     payload = course.default(stage.key, state, team.name)
                     if payload is not None:
-                        db.add(Decision(game_id=game.id, team_id=teams[team.name].id, stage=stage.key,
-                                        payload=payload, user_id=None))
+                        filled.append(Decision(game_id=game.id, team_id=teams[team.name].id, stage=stage.key,
+                                               payload=payload, user_id=None))
+            db.add_all(filled)
             db.flush()
             state = self._state(db, game)
         result = course.close(stage.key, state)
+        events = []
         if result is not None:
-            db.add(GameEvent(game_id=game.id, kind="result", stage=stage.key, payload=result, user_id=ctx.user_id))
+            events.append(GameEvent(game_id=game.id, kind="result", stage=stage.key, payload=result, user_id=ctx.user_id))
+            db.add_all(events)
+            db.flush()
+        return [e.id for e in events], [d.id for d in filled]
 
     # ---------- 老师的操作 ----------
 
@@ -241,17 +260,51 @@ class GameService:
             game, ctx, course, stages = self._mutable(db, game_id, ctx)
             self._require_teacher(ctx)
             current = self._stage(stages, game.stage)
-            if current is not None:
-                self._close(db, game, course, current, ctx)
+            events, decisions = self._close(db, game, course, current, ctx) if current else ([], [])
+            back = {"stage": game.stage, "opened": game.stage_opened_at and game.stage_opened_at.isoformat(),
+                    "deadline": game.stage_deadline and game.stage_deadline.isoformat(), "events": events, "decisions": decisions}
             index = stages.index(current) + 1 if current else 0
             now = self._now()
             if index >= len(stages) or (game.last_lesson is not None and stages[index].lesson > game.last_lesson):
                 game.stage, game.stage_opened_at, game.stage_deadline, game.finished_at = None, None, None, now
+                db.add(GameEvent(game_id=game.id, kind="finish", stage=current.key, payload={"back": back}, user_id=ctx.user_id, created_at=now))
             else:
                 nxt = stages[index]
                 game.stage, game.stage_opened_at = nxt.key, now
                 game.stage_deadline = now + timedelta(minutes=nxt.minutes) if nxt.minutes else None
-                db.add(GameEvent(game_id=game.id, kind="open", stage=nxt.key, payload={}, user_id=ctx.user_id, created_at=now))
+                db.add(GameEvent(game_id=game.id, kind="open", stage=nxt.key, payload={"back": back}, user_id=ctx.user_id, created_at=now))
+            game.version += 1
+
+    def _last_step(self, db: Session, game: Game) -> GameEvent:
+        """老师最近一次“下一步”。新阶段里已经有人提交、对话或录入过，就不能再撤回。"""
+        events = db.scalars(select(GameEvent).where(GameEvent.game_id == game.id).order_by(GameEvent.id)).all()
+        gone, filled = self._undone(events)
+        step = next((e for e in reversed(events) if e.kind in ("open", "finish") and e.id not in gone), None)
+        if step is None or "back" not in step.payload:
+            raise GameError("没有可以撤回的步骤")
+        if step.kind == "open" and (
+                any(e.id > step.id and e.stage == step.stage and e.kind in ("record", "talk") for e in events)
+                or any(i not in filled for i in db.scalars(select(Decision.id).where(Decision.game_id == game.id, Decision.stage == step.stage)))):
+            raise GameError("这个阶段已经有提交或录入，不能撤回了")
+        return step
+
+    def undo(self, game_id: int, ctx: Context, version: int) -> None:
+        """撤回误点的“下一步”：回到上一个阶段，各组交过的都在，倒计时接着剩下的走。课刚结束时也能撤回。
+        version 是老师看到的版本：页面已经过时就不撤，免得连点两下退了两步。"""
+        with self._sessions.begin() as db:
+            game, ctx = self._load(db, game_id, ctx, lock=True)
+            self._require_teacher(ctx)
+            if game.archived_at is not None:
+                raise GameError("这一局已经归档")
+            if game.version != version:
+                raise GameError("课堂刚刚有变化，请看一眼现在的阶段再决定")
+            step, now = self._last_step(db, game), self._now()
+            back, away = step.payload["back"], now - step.created_at
+            later = lambda moment: datetime.fromisoformat(moment) + away if moment else None
+            game.stage, game.finished_at = back["stage"], None
+            game.stage_opened_at, game.stage_deadline = later(back["opened"]), later(back["deadline"])
+            db.add(GameEvent(game_id=game.id, kind="undo", stage=back["stage"] or "", user_id=ctx.user_id, created_at=now, payload={
+                "from": step.stage, "events": [step.id, *back["events"]], "decisions": back["decisions"]}))
             game.version += 1
 
     def extend(self, game_id: int, ctx: Context, minutes: int) -> None:
@@ -554,7 +607,11 @@ class GameService:
         if kept is None or kept.game.version < game.version:
             with self._sessions() as db:
                 fresh = db.get(Game, game.id)
-                kept = _Snapshot(fresh, self._state(db, fresh), self._now())
+                try:
+                    undo = self._last_step(db, fresh).payload["back"]["stage"] or ""
+                except GameError:
+                    undo = None
+                kept = _Snapshot(fresh, self._state(db, fresh), self._now(), undo)
         with self._guard:
             self._snapshots[game.id] = kept
             self._snapshots.move_to_end(game.id)
@@ -596,6 +653,8 @@ class GameService:
                        for i, s in enumerate(shown)],
             "trial": game.last_lesson,
         }
+        if ctx.role == "teacher":
+            head["undo"] = None if game.archived_at else snapshot.undo
         if ctx.role == "teacher" and current and current.form:
             done = state.decisions.get(current.key, {})
             head["submitted"] = {t: t in done for t in self._required(course, current, state)}

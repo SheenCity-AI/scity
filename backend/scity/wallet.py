@@ -21,6 +21,10 @@ class SpendCapReached(RuntimeError):
     """累计费用到了上限，不再调用模型。"""
 
 
+class SchoolCapReached(RuntimeError):
+    """一所学校的费用到了它自己的上限；别的学校不受影响。"""
+
+
 @dataclass(frozen=True)
 class ModelCall:
     model: str
@@ -182,6 +186,21 @@ class WalletService:
     def spent_yuan(self) -> float:
         with self._sessions() as db:
             return int(db.scalar(select(func.sum(UsageRecord.cost_micro))) or 0) / 1_000_000
+
+    def school_spent_yuan(self, school_id: int) -> float:
+        """这所学校各班的课题里，AI 累计花了多少。主聊天不属于哪个班，不算在内（由个人点数限制）。"""
+        with self._sessions() as db:
+            return int(db.scalar(select(func.sum(UsageRecord.cost_micro)).join(Space, Space.id == UsageRecord.space_id).where(
+                (Space.parent_id == school_id) | (Space.id == school_id))) or 0) / 1_000_000
+
+    def check_school_cap(self, ctx: Context) -> None:
+        if ctx.space_id is None:
+            return
+        with self._sessions() as db:
+            space = db.get(Space, ctx.space_id)
+            school = space.parent if space.parent_id else space
+        if school.spend_cap_yuan is not None and self.school_spent_yuan(school.id) >= school.spend_cap_yuan:
+            raise SchoolCapReached(f"{school.name} 的 AI 费用已到上限 {school.spend_cap_yuan} 元")
 
     def check_spend_cap(self, cap_yuan: float | None) -> None:
         if cap_yuan is not None and self.spent_yuan() >= cap_yuan:

@@ -49,6 +49,7 @@ class Space(Base):
     kind: Mapped[str] = mapped_column(String(20))
     name: Mapped[str] = mapped_column(String(100))
     parent_id: Mapped[int | None] = mapped_column(ForeignKey("space.id"), nullable=True, index=True)
+    spend_cap_yuan: Mapped[float | None] = mapped_column(Float, nullable=True)  # 只对学校有用：下属各班的 AI 费用累计到这个数就停，空着不限
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     parent: Mapped["Space | None"] = relationship(remote_side=[id])
 
@@ -211,7 +212,7 @@ class GameEvent(Base):
 
     kind：open 开启阶段 / extend 延长 / record 老师录入 / result 关闭阶段时课程插件算出的结果 /
     talk 一个组和课里的 AI 角色的一问一答（payload 里有 team、q、a）/
-    shares 老师定的一个组的贡献比例（payload 里有 team、shares）。
+    finish 上完了 / undo 老师撤回了一次“下一步”（payload 里是不再算数的记录编号）/ shares 老师定的一个组的贡献比例（payload 里有 team、shares）。
     """
 
     __tablename__ = "game_event"

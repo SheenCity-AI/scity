@@ -348,3 +348,47 @@ def test_unchanged_only_answers_members_of_an_open_game(room, spaces):
     assert room.games.unchanged(room.workspace, spaces.ensure_user("ou_stranger"), version) is None
     room.games.create(room.workspace, "toy@1", seed="s2", teams=[{"name": "第1组"}])
     assert room.games.view(room.game, room.ctx(room.a))["archived"]
+
+
+def test_teacher_takes_back_a_mistaken_next(room):
+    teacher, g = room.ctx(room.teacher), room.games
+    look = lambda who=None: g.view(room.game, room.ctx(who or room.teacher))
+    undo = lambda: g.undo(room.game, teacher, g.version(room.game))
+    assert look()["undo"] is None
+    g.advance(room.game, teacher)
+    assert look()["undo"] == ""
+    undo()
+    assert look()["stage"] is None and look()["undo"] is None  # 误点了“开始上课”
+    g.advance(room.game, teacher)
+    g.advance(room.game, teacher)  # 暗标，10 分钟
+    g.submit(room.game, room.ctx(room.a), {"price": 300})
+    with pytest.raises(GameError, match="已经有提交"):
+        undo()
+    g.submit(room.game, room.ctx(room.c), {"price": 200})
+    room.clock.forward(4)
+    g.advance(room.game, teacher)  # 结束暗标：算出结果、系统对手代填
+    assert look(room.a)["course"]["winner"] == "第1组"
+    room.clock.forward(3)
+    undo()
+    view = look()
+    assert view["stage"]["key"] == "bid" and view["stage"]["deadline"] == "2026-11-20T09:13:00Z"  # 误点的 3 分钟补回来，还剩 6 分钟
+    assert view["course"]["result"] is None and set(view["course"]["bids"]) == {"第1组", "第2组"}  # 结果和代填都不算，各组交的还在
+    g.submit(room.game, room.ctx(room.c), {"price": 500})
+    g.advance(room.game, teacher)
+    assert look(room.a)["course"]["winner"] == "第2组"  # 重新结束，按新的填报算
+    with pytest.raises(GameError, match="老师"):
+        g.undo(room.game, room.ctx(room.a), g.version(room.game))
+    with pytest.raises(GameError, match="刚刚有变化"):
+        g.undo(room.game, teacher, g.version(room.game) - 1)
+
+
+def test_undo_reopens_a_course_that_was_just_finished(room):
+    teacher, g = room.ctx(room.teacher), room.games
+    for _ in range(4):
+        g.advance(room.game, teacher) if _ != 2 else (room.clock.forward(20), g.advance(room.game, teacher))
+    room.clock.forward(20)
+    g.advance(room.game, teacher)
+    assert g.view(room.game, teacher)["finished"]
+    g.undo(room.game, teacher, g.version(room.game))
+    view = g.view(room.game, teacher)
+    assert not view["finished"] and view["stage"]["key"] == "sealed"

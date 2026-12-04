@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 from scity.models import LedgerEntry, UsageRecord, Wallet, utcnow
 from scity.report import usage_by_space
 from scity.spaces import NotMember
-from scity.wallet import ModelCall, SpendCapReached, points_for
+from scity.wallet import ModelCall, SchoolCapReached, SpendCapReached, points_for
 
 SOON = utcnow() + timedelta(days=30)
 LATER = utcnow() + timedelta(days=90)
@@ -160,3 +160,19 @@ def test_spend_cap_counts_every_call_including_system_ones(world, wallets):
     wallets.check_spend_cap(None)
     with pytest.raises(SpendCapReached):
         wallets.check_spend_cap(0.06)
+
+
+def test_one_school_hitting_its_cap_does_not_stop_the_others(world, wallets, spaces):
+    other = spaces.create_space("class", "二班", parent_id=spaces.create_space("school", "乙学校"))
+    spaces.add_member(world.uid, other, "student")
+    elsewhere = world.ctx(spaces.create_workspace(other, "topic", "沙盘"))
+    wallets.charge_turn(world.ctx(world.topic), [ModelCall("m", 40_000, 0)], "r1")
+    assert wallets.school_spent_yuan(world.school) == pytest.approx(0.04)
+    wallets.check_school_cap(world.ctx(world.topic))  # 没设上限：不限
+    spaces.set_spend_cap(world.school, 0.04)
+    with pytest.raises(SchoolCapReached):
+        wallets.check_school_cap(world.ctx(world.topic))
+    for ctx in (elsewhere, world.ctx(), world.ctx(world.project)):
+        wallets.check_school_cap(ctx)
+    with pytest.raises(ValueError):
+        spaces.set_spend_cap(world.klass, 5)

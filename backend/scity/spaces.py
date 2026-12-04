@@ -110,6 +110,16 @@ class SpaceService:
             db.flush()
             return space.id
 
+    def set_spend_cap(self, school_id: int, yuan: float | None) -> None:
+        """给一所学校设 AI 费用上限（累计，元）；None 是不限。"""
+        with self._sessions.begin() as db:
+            school = db.get(Space, school_id)
+            if school is None or school.kind != "school":
+                raise ValueError("没有这所学校")
+            if yuan is not None and not yuan >= 0:
+                raise ValueError("上限不能是负数")
+            school.spend_cap_yuan = yuan
+
     def find_space(self, kind: str, name: str, parent_id: int | None = None) -> int | None:
         with self._sessions() as db:
             return db.scalar(select(Space.id).where(Space.kind == kind, Space.name == name,

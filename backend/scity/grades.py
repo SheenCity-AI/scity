@@ -72,9 +72,9 @@ def to_xlsx(book: dict) -> bytes:
     wb = Workbook()
     people = wb.active
     people.title = "个人成绩"
-    fill(people, [["组", "姓名", "小组成绩", "贡献比例（%）", "换算系数", "个人成绩", "已评部分占总分（%）"]] + [
-        [t["title"], m["name"], t["score"], m["share"], round(factor(m["share"], len(t["members"])), 3), m["score"], round(t["graded"] * 100)]
-        for t in book["teams"] for m in t["members"]], [24, 14, 10, 14, 10, 10, 20])
+    fill(people, [["组", "学号", "姓名", "小组成绩", "贡献比例（%）", "换算系数", "个人成绩", "已评部分占总分（%）"]] + [
+        [t["title"], m["no"], m["name"], t["score"], m["share"], round(factor(m["share"], len(t["members"])), 3), m["score"], round(t["graded"] * 100)]
+        for t in book["teams"] for m in t["members"]], [24, 16, 14, 10, 14, 10, 10, 20])
     fill(wb.create_sheet("小组各板块"), [["组"] + [f"{b['name']}（{b['weight'] * 100:g}%）" for b in book["blocks"]] + ["小组成绩"]] + [
         [t["title"]] + [t["blocks"].get(b["id"]) for b in book["blocks"]] + [t["score"]] for t in book["teams"]], [24] + [16] * min(24, len(book["blocks"]) + 1))
     out = io.BytesIO()

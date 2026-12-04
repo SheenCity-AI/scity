@@ -28,6 +28,7 @@ from .chat import CAP_REACHED, refusal
 from .demo import DemoEnrollment
 from .game import GameError, GameService
 from .grades import to_xlsx
+from .roster import Roster, RosterError
 from .knowledge import KnowledgeMap
 from .models import MAJOR_LEVELS
 from .personas import persona_for
@@ -130,6 +131,11 @@ class ExtendBody(BaseModel):
     minutes: int
 
 
+class ClaimBody(BaseModel):
+    name: str = Field(max_length=64)
+    student_no: str = Field(max_length=40)
+
+
 class SharesBody(BaseModel):
     team: str = Field(max_length=100)
     shares: dict[int, float] = Field(max_length=50)
@@ -175,6 +181,8 @@ def create_app(settings, sessions, spaces: SpaceService, wallets: WalletService,
     demo = DemoEnrollment(sessions, spaces, wallets)
     locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
     knowledge = KnowledgeMap(sessions)
+    roster = Roster(sessions, spaces, wallets)
+    misses: dict[int, list[float]] = defaultdict(list)  # 认领名单没对上的时刻：十分钟内错 8 次就先停一停，防止挨个猜学号
     talk_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)  # 一局里同一时间只让一句话在问：次数才数得准
 
     async def current_user(request: Request) -> int:
@@ -222,6 +230,20 @@ def create_app(settings, sessions, spaces: SpaceService, wallets: WalletService,
                 "course": games.cover(w.id) if games and w.kind == "topic" else None,
             } for w in spaces.workspaces(user_id)],
         }
+
+    @app.post("/api/roster/claim")
+    def claim(body: ClaimBody, user_id: int = Depends(current_user)) -> dict:
+        """学生输入姓名和学号（老师用教师码），对上名单就进班。"""
+        misses[user_id] = [t for t in misses[user_id] if t > time.time() - 600]
+        if len(misses[user_id]) >= 8:
+            raise HTTPException(429, "试的次数太多了，请过十分钟再试，或者问老师")
+        try:
+            joined = roster.claim(user_id, body.name, body.student_no)
+        except RosterError as exc:
+            misses[user_id].append(time.time())
+            raise HTTPException(409, str(exc)) from exc
+        log.info("roster claimed user=%s workspaces=%s", user_id, len(joined))
+        return {"ok": True, "joined": joined}
 
     @app.get("/api/chat/history")
     async def history(workspace_id: int | None = None, user_id: int = Depends(current_user)) -> dict:

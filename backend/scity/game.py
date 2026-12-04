@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from . import grades
 from .course import GameState, Stage, TeamInfo
-from .models import Decision, Game, GameEvent, KnowledgeMark, Membership, Team, TeamMember, UploadedFile, User, Workspace, utcnow
+from .models import Decision, Game, GameEvent, KnowledgeMark, Membership, RosterEntry, Team, TeamMember, UploadedFile, User, Workspace, utcnow
 from .spaces import Context, resolve_context
 
 
@@ -332,6 +332,8 @@ class GameService:
             blocks = [b for b in book["blocks"] if game.last_lesson is None or b["lesson"] <= game.last_lesson]
             names = dict(db.execute(select(User.id, User.display_name).join(TeamMember, TeamMember.user_id == User.id).where(
                 TeamMember.game_id == game.id)).all())
+            numbers = dict(db.execute(select(RosterEntry.user_id, RosterEntry.student_no).where(
+                RosterEntry.workspace_id == game.workspace_id, RosterEntry.user_id.is_not(None), RosterEntry.role == "student")).all())
             saved = {e.payload["team"]: {int(k): v for k, v in e.payload["shares"].items()} for e in db.scalars(select(GameEvent).where(
                 GameEvent.game_id == game.id, GameEvent.kind == "shares").order_by(GameEvent.id))}
         teams = []
@@ -347,7 +349,7 @@ class GameService:
                 "name": t.name, "title": f"{t.name} · {t.company}" if t.company and t.company != t.name else t.name,
                 "score": score, "graded": graded, "stale": stale,
                 "blocks": {b["id"]: book["scores"].get(b["id"], {}).get(t.name) for b in blocks},
-                "members": [{"id": u, "name": names.get(u) or f"（还没登录过的学生 {u}）", "share": shares[u],
+                "members": [{"id": u, "name": names.get(u) or f"（还没登录过的学生 {u}）", "no": numbers.get(u, ""), "share": shares[u],
                              "score": grades.personal_score(score, shares[u], len(t.members))} for u in t.members]})
         return {"teams": teams, "blocks": [{k: b[k] for k in ("id", "name", "lesson", "weight")} for b in blocks],
                 "rule": {"strength": grades.STRENGTH, "lowest": grades.LOWEST, "highest": grades.HIGHEST},

@@ -313,6 +313,25 @@ class KnowledgePointMajor(Base):
     major_id: Mapped[int] = mapped_column(ForeignKey("major.id"), index=True)
 
 
+class RosterEntry(Base):
+    """一个课题的名单：开课时只有姓名和学号，本人第一次打开平台时认领，之后 user_id 才有值。见 roster.py。"""
+
+    __tablename__ = "roster_entry"
+    __table_args__ = (UniqueConstraint("workspace_id", "student_no"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("workspace.id"), index=True)
+    role: Mapped[str] = mapped_column(String(20))
+    name: Mapped[str] = mapped_column(String(64))
+    student_no: Mapped[str] = mapped_column(String(40), index=True)  # 学号；老师的是系统生成的教师码
+    level: Mapped[str] = mapped_column(String(20), default="")
+    major_code: Mapped[str] = mapped_column(String(20), default="")
+    team: Mapped[str] = mapped_column(String(100), default="")  # 预定进哪一组，空着就由老师分
+    points: Mapped[int] = mapped_column(Integer, default=0)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("user.id"), nullable=True, index=True)
+    bound_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 class UploadedFile(Base):
     """学生在课题里上传的一个文件。正文存在服务器的上传目录里，库里只记是谁、哪一局、哪个阶段、哪一项。
     组里的成员和这个班的任务老师能看；别人拿到链接也打不开。"""

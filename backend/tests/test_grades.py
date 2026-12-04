@@ -64,5 +64,5 @@ def test_excel_keeps_names_as_text(room):  # noqa: F811
     book = room.games.gradebook(room.game, room.ctx(room.teacher))
     book["teams"][0]["members"][0]["name"] = "=1+1"
     sheet = load_workbook(io.BytesIO(grades.to_xlsx(book)))["个人成绩"]
-    assert sheet["B2"].value == "=1+1" and sheet["B2"].data_type == "s"
-    assert sheet["C2"].value == 76 and sheet["F2"].value == 76
+    assert sheet["C2"].value == "=1+1" and sheet["C2"].data_type == "s"
+    assert sheet["D2"].value == 76 and sheet["G2"].value == 76

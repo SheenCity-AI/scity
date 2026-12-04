@@ -319,3 +319,32 @@ def test_a_trial_game_stops_after_the_lessons_it_opened(room):
     with pytest.raises(GameError, match="已经结束"):
         room.games.advance(game, teacher)
     assert room.games.view(room.games.create(room.workspace, "toy@1", seed="f", teams=[{"name": "甲", "members": [room.a]}]), teacher)["trial"] is None
+
+
+def test_a_group_shares_one_computed_page_until_something_changes(room):
+    course, seen = room.games._courses["toy@1"], []
+    plain = course.view
+    course.view = lambda state, team, role: seen.append((team, role)) or plain(state, team, role)
+    teacher = room.ctx(room.teacher)
+    room.games.advance(room.game, teacher)
+    room.games.advance(room.game, teacher)  # 暗标
+    look = lambda user: room.games.view(room.game, room.ctx(user))
+    first = look(room.a)
+    assert look(room.a) == first and len(seen) == 1                       # 没变化：不重算
+    room.games.submit(room.game, room.ctx(room.a), {"price": 300})
+    assert look(room.a)["course"]["mine"] == {"price": 300}               # 一提交就是新的
+    assert look(room.c)["course"]["mine"] is None and look(room.c)["team"] != first["team"]  # 别的组看不到
+    assert look(room.teacher)["course"]["bids"]                           # 老师看到老师的
+    before = len(seen)
+    room.clock.forward(1)
+    look(room.a)
+    assert len(seen) == before + 1                                        # 过一分钟重算：有的内容按时间放出
+
+
+def test_unchanged_only_answers_members_of_an_open_game(room, spaces):
+    version = room.games.version(room.game)
+    assert room.games.unchanged(room.workspace, room.a, version) == room.game
+    assert room.games.unchanged(room.workspace, room.a, version - 1) is None
+    assert room.games.unchanged(room.workspace, spaces.ensure_user("ou_stranger"), version) is None
+    room.games.create(room.workspace, "toy@1", seed="s2", teams=[{"name": "第1组"}])
+    assert room.games.view(room.game, room.ctx(room.a))["archived"]

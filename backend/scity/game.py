@@ -5,16 +5,26 @@
 """
 from __future__ import annotations
 
+import json
+import threading
+from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import bindparam, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from .course import GameState, Stage, TeamInfo
-from .models import Decision, Game, GameEvent, KnowledgeMark, Membership, Team, TeamMember, UploadedFile, User, utcnow
+from .models import Decision, Game, GameEvent, KnowledgeMark, Membership, Team, TeamMember, UploadedFile, User, Workspace, utcnow
 from .spaces import Context, resolve_context
+
+
+_UNCHANGED = select(Game.id).join(Workspace, Workspace.id == Game.workspace_id).join(
+    Membership, Membership.space_id == Workspace.space_id).where(
+    Game.workspace_id == bindparam("workspace"), Game.archived_at.is_(None),
+    Game.version == bindparam("since"), Workspace.archived_at.is_(None),
+    Membership.user_id == bindparam("user"), Membership.active)
 
 
 class GameError(Exception):
@@ -37,11 +47,32 @@ def _iso(moment: datetime | None) -> str | None:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ") if moment else None
 
 
+class _Snapshot:
+    """一局在某个版本号下的样子，以及已经算好的课程内容。版本号一变就整个换掉。"""
+
+    def __init__(self, game: Game, state: GameState, at: datetime):
+        self.game, self.state, self.at = game, state, at
+        self.pages: dict[tuple[str | None, str], tuple[int, str]] = {}  # (组, 身份) → (阶段开了几分钟, 课程内容的 JSON)
+
+    def state_at(self, now: datetime) -> GameState:
+        """状态里只有阶段用时会自己走，按现在的时间补上。"""
+        state, passed = self.state, (now - self.at).total_seconds() / 60
+        if state.stage is None or passed <= 0:
+            return state
+        return replace(state, stage_minutes=state.stage_minutes + passed,
+                       spent={**state.spent, state.stage: state.spent.get(state.stage, 0.0) + passed})
+
+
 class GameService:
+    KEEP = 64  # 内存里最多留几局算好的内容
+
     def __init__(self, sessions: sessionmaker, courses: dict, now: Callable[[], datetime] = utcnow):
         self._sessions = sessions
         self._courses = courses
         self._now = now
+        self._snapshots: OrderedDict[int, _Snapshot] = OrderedDict()
+        self._guard = threading.Lock()                # 只护着下面这个字典和上面这个，不在里面做计算
+        self._busy: dict[int, threading.Lock] = {}    # 每局一把：全班同时来取时只算一遍
 
     # ---------- 开局 ----------
 
@@ -57,6 +88,7 @@ class GameService:
         with self._sessions.begin() as db:
             for old in db.scalars(select(Game).where(Game.workspace_id == workspace_id, Game.archived_at.is_(None))):
                 old.archived_at = self._now()
+                old.version += 1
             game = Game(workspace_id=workspace_id, course_ref=course_ref, seed=seed, last_lesson=last_lesson)
             db.add(game)
             db.flush()
@@ -101,6 +133,12 @@ class GameService:
     def version(self, game_id: int) -> int:
         with self._sessions() as db:
             return db.get(Game, game_id).version
+
+    def unchanged(self, workspace_id: int, user_id: int, since: int) -> int | None:
+        """每台电脑每隔两秒问一次的就是这句，所以只查一次库：这个人还在这个班、这一局还是这个版本，返回局的编号。
+        其余情况（有变化、没开局、没权限）都返回 None，由正常流程去处理。"""
+        with self._sessions() as db:
+            return db.execute(_UNCHANGED, {"workspace": workspace_id, "user": user_id, "since": since}).scalar()
 
     # ---------- 内部 ----------
 
@@ -453,30 +491,56 @@ class GameService:
         with self._sessions() as db:
             return self._state(db, db.get(Game, game_id))
 
+    def _snapshot(self, game: Game) -> _Snapshot:
+        """这一局的现成状态；比 game 旧就重新读。调用时要拿着这一局的锁。"""
+        with self._guard:
+            kept = self._snapshots.get(game.id)
+        if kept is None or kept.game.version < game.version:
+            with self._sessions() as db:
+                fresh = db.get(Game, game.id)
+                kept = _Snapshot(fresh, self._state(db, fresh), self._now())
+        with self._guard:
+            self._snapshots[game.id] = kept
+            self._snapshots.move_to_end(game.id)
+            while len(self._snapshots) > self.KEEP:
+                self._snapshots.popitem(last=False)
+        return kept
+
     def view(self, game_id: int, ctx: Context) -> dict:
-        """这个人此刻看到的一局：通用部分由引擎给，课程内容由插件按身份给。"""
+        return json.loads(self.view_json(game_id, ctx))
+
+    def view_json(self, game_id: int, ctx: Context) -> str:
+        """这个人此刻看到的一局：通用部分由引擎给，课程内容由插件按身份给。
+        课程内容同一版本、同一组的人看到的一样，只算一次；有的内容按阶段开了几分钟放出，所以每过一分钟重算。"""
         with self._sessions() as db:
             game, ctx = self._load(db, game_id, ctx)
+        with self._guard:
+            busy = self._busy.setdefault(game_id, threading.Lock())
+        with busy:
+            snapshot, now = self._snapshot(game), self._now()
+            game, state = snapshot.game, snapshot.state_at(now)
             course = self._courses[game.course_ref]
-            state = self._state(db, game)
             team = next((t.name for t in state.teams if ctx.user_id in t.members), None)
-            current = self._stage(course.stages, game.stage)
-            shown = [s for s in course.stages if game.last_lesson is None or s.lesson <= game.last_lesson]  # 体验班只列出开放的几次课
-            position = shown.index(current) if current else (len(shown) if game.finished_at else -1)
-            view = {
-                "game": game.id, "version": game.version, "role": ctx.role, "team": team,
-                "now": _iso(self._now()), "finished": game.finished_at is not None,
-                "archived": game.archived_at is not None,
-                "stage": current and {"key": current.key, "name": current.name, "lesson": current.lesson,
-                                      "form": current.form, "ends": current.ends,
-                                      "opened_at": _iso(game.stage_opened_at), "deadline": _iso(game.stage_deadline)},
-                "stages": [{"key": s.key, "name": s.name, "lesson": s.lesson,
-                            "status": "done" if i < position else "current" if i == position else "todo"}
-                           for i, s in enumerate(shown)],
-                "trial": game.last_lesson,
-                "course": course.view(state, team, ctx.role),
-            }
-            if ctx.role == "teacher" and current and current.form:
-                done = state.decisions.get(current.key, {})
-                view["submitted"] = {t: t in done for t in self._required(course, current, state)}
-            return view
+            minute, content = snapshot.pages.get((team, ctx.role), (None, ""))
+            if minute != int(state.stage_minutes):
+                content = json.dumps(course.view(state, team, ctx.role), ensure_ascii=False)
+                snapshot.pages[(team, ctx.role)] = (int(state.stage_minutes), content)
+        current = self._stage(course.stages, game.stage)
+        shown = [s for s in course.stages if game.last_lesson is None or s.lesson <= game.last_lesson]  # 体验班只列出开放的几次课
+        position = shown.index(current) if current else (len(shown) if game.finished_at else -1)
+        head = {
+            "game": game.id, "version": game.version, "role": ctx.role, "team": team,
+            "now": _iso(now), "finished": game.finished_at is not None,
+            "archived": game.archived_at is not None,
+            "stage": current and {"key": current.key, "name": current.name, "lesson": current.lesson,
+                                  "form": current.form, "ends": current.ends,
+                                  "opened_at": _iso(game.stage_opened_at), "deadline": _iso(game.stage_deadline)},
+            "stages": [{"key": s.key, "name": s.name, "lesson": s.lesson,
+                        "status": "done" if i < position else "current" if i == position else "todo"}
+                       for i, s in enumerate(shown)],
+            "trial": game.last_lesson,
+        }
+        if ctx.role == "teacher" and current and current.form:
+            done = state.decisions.get(current.key, {})
+            head["submitted"] = {t: t in done for t in self._required(course, current, state)}
+        return f'{json.dumps(head, ensure_ascii=False)[:-1]}, "course": {content}}}'

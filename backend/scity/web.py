@@ -170,7 +170,7 @@ def create_app(settings, sessions, spaces: SpaceService, wallets: WalletService,
     knowledge = KnowledgeMap(sessions)
     talk_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)  # 一局里同一时间只让一句话在问：次数才数得准
 
-    def current_user(request: Request) -> int:
+    async def current_user(request: Request) -> int:
         user_id = verify_session(request.cookies.get(COOKIE, ""), settings.web_secret)
         if user_id is None:
             raise HTTPException(401, "请从飞书重新打开")
@@ -329,15 +329,14 @@ def create_app(settings, sessions, spaces: SpaceService, wallets: WalletService,
         return {"ok": True, "version": games.version(game_id)}
 
     @app.get("/api/workspaces/{workspace_id}/game")
-    def game_state(workspace_id: int, since: int | None = None, user_id: int = Depends(current_user)) -> dict:
+    def game_state(workspace_id: int, since: int | None = None, user_id: int = Depends(current_user)):
         """各台电脑每隔几秒问一次；带上 since 时，没变化只回一个很小的应答。"""
+        if since is not None and games and (same := games.unchanged(workspace_id, user_id, since)) is not None:
+            return Response(f'{{"game":{same},"version":{since},"changed":false}}', media_type="application/json")
         ctx, game_id = game_of(user_id, workspace_id)
         if game_id is None:
             return {"game": None}
-        version = games.version(game_id)
-        if since is not None and since == version:
-            return {"game": game_id, "version": version, "changed": False}
-        return games.view(game_id, ctx)
+        return Response(games.view_json(game_id, ctx), media_type="application/json")
 
     @app.post("/api/workspaces/{workspace_id}/game/submit")
     def game_submit(workspace_id: int, body: PayloadBody, user_id: int = Depends(current_user)) -> dict:

@@ -353,7 +353,8 @@ class KnowledgeMark(Base):
 
 def make_session_factory(database_url: str, create: bool = False) -> sessionmaker:
     """create=True 时直接按当前定义建表，只用于测试和本地试用；正式环境用 alembic 升级。"""
-    engine = create_engine(database_url)
+    # 上课时请求很密，连接留着反复用；默认只留 5 条，多出来的用完就断，会一直在重连
+    engine = create_engine(database_url, **({"pool_size": 20, "max_overflow": 10} if database_url.startswith("postgresql") else {}))
     if create:
         Base.metadata.create_all(engine)
     return sessionmaker(engine, expire_on_commit=False)

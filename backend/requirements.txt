@@ -9,3 +9,5 @@ uvicorn
 httpx
 pytest
 pytest-asyncio
+uvloop
+httptools

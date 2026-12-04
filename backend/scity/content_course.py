@@ -398,6 +398,10 @@ class ContentCourse:
         got = [(b["weight"], done[b["id"]][team]) for b in self.blocks if done.get(b["id"], {}).get(team) is not None]
         return sum(w * v * 10 for w, v in got), sum(w for w, _ in got)
 
+    def scorebook(self, state) -> dict:
+        """给成绩册用：有哪些评价板块、各占多少、每组得了几分。"""
+        return {"blocks": self.blocks, "scores": self.grades(state)}
+
     def card_scores(self, state, team: str) -> dict:
         """板块的分只落到“展开”的知识点上：{知识点编号: 分}，给知识图用。"""
         done = self.grades(state)

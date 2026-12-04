@@ -15,17 +15,19 @@ import os
 import time
 from collections import defaultdict
 from dataclasses import dataclass
+from urllib.parse import quote
 from uuid import uuid4
 
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from .chat import CAP_REACHED, refusal
 from .demo import DemoEnrollment
 from .game import GameError, GameService
+from .grades import to_xlsx
 from .knowledge import KnowledgeMap
 from .models import MAJOR_LEVELS
 from .personas import persona_for
@@ -126,6 +128,11 @@ class PayloadBody(BaseModel):
 
 class ExtendBody(BaseModel):
     minutes: int
+
+
+class SharesBody(BaseModel):
+    team: str = Field(max_length=100)
+    shares: dict[int, float] = Field(max_length=50)
 
 
 class TeamBody(BaseModel):
@@ -365,6 +372,33 @@ def create_app(settings, sessions, spaces: SpaceService, wallets: WalletService,
     def game_team(workspace_id: int, body: TeamBody, user_id: int = Depends(current_user)) -> dict:
         log.info("team move teacher=%s workspace=%s student=%s to=%s", user_id, workspace_id, body.student, body.team)
         return act(user_id, workspace_id, lambda game_id, ctx: games.set_team(game_id, ctx, body.student, body.team))
+
+    def gradebook(user_id: int, workspace_id: int) -> dict:
+        ctx, game_id = game_of(user_id, workspace_id)
+        if game_id is None:
+            raise HTTPException(404, "这个课题还没有开局")
+        try:
+            return games.gradebook(game_id, ctx)
+        except GameError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/api/workspaces/{workspace_id}/game/grades")
+    def game_grades(workspace_id: int, user_id: int = Depends(current_user)) -> dict:
+        """老师看成绩：小组成绩、贡献比例、个人成绩。"""
+        return gradebook(user_id, workspace_id)
+
+    @app.get("/api/workspaces/{workspace_id}/game/grades.xlsx")
+    def game_grades_file(workspace_id: int, user_id: int = Depends(current_user)) -> Response:
+        data = to_xlsx(gradebook(user_id, workspace_id))
+        log.info("grades exported teacher=%s workspace=%s", user_id, workspace_id)
+        return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        headers={"Content-Disposition": f"attachment; filename=\"grades-{workspace_id}.xlsx\"; filename*=UTF-8''{quote('成绩表.xlsx')}",
+                                 "Cache-Control": "no-store"})
+
+    @app.post("/api/workspaces/{workspace_id}/game/shares")
+    def game_shares(workspace_id: int, body: SharesBody, user_id: int = Depends(current_user)) -> dict:
+        """老师调整一个组里每个人的贡献比例。"""
+        return act(user_id, workspace_id, lambda game_id, ctx: games.set_shares(game_id, ctx, body.team, body.shares))
 
     @app.post("/api/workspaces/{workspace_id}/game/record")
     def game_record(workspace_id: int, body: PayloadBody, user_id: int = Depends(current_user)) -> dict:

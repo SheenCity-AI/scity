@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import bindparam, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from . import grades
 from .course import GameState, Stage, TeamInfo
 from .models import Decision, Game, GameEvent, KnowledgeMark, Membership, Team, TeamMember, UploadedFile, User, Workspace, utcnow
 from .spaces import Context, resolve_context
@@ -315,6 +316,59 @@ class GameService:
             db.add(GameEvent(game_id=game.id, kind="team", stage=game.stage or "", user_id=ctx.user_id,
                              payload={"student": user_id, "from": before, "to": team or None}))
             game.version += 1
+
+    # ---------- 成绩册 ----------
+
+    def gradebook(self, game_id: int, ctx: Context) -> dict:
+        """老师看的成绩册：小组成绩、每个人的贡献比例和换算后的个人成绩。课上完以后也能看。"""
+        with self._sessions() as db:
+            game, ctx = self._load(db, game_id, ctx)
+            self._require_teacher(ctx)
+            make = getattr(self._courses[game.course_ref], "scorebook", None)
+            if make is None:
+                raise GameError("这门课没有评分")
+            state = self._state(db, game)
+            book = make(state)
+            blocks = [b for b in book["blocks"] if game.last_lesson is None or b["lesson"] <= game.last_lesson]
+            names = dict(db.execute(select(User.id, User.display_name).join(TeamMember, TeamMember.user_id == User.id).where(
+                TeamMember.game_id == game.id)).all())
+            saved = {e.payload["team"]: {int(k): v for k, v in e.payload["shares"].items()} for e in db.scalars(select(GameEvent).where(
+                GameEvent.game_id == game.id, GameEvent.kind == "shares").order_by(GameEvent.id))}
+        teams = []
+        for t in state.teams:
+            if t.npc:
+                continue
+            shares = saved.get(t.name)
+            stale = shares is not None and set(shares) != set(t.members)  # 定了比例之后组员变了：回到平均分配，提醒老师重新定
+            if shares is None or stale:
+                shares = dict(zip(t.members, grades.even_shares(len(t.members)))) if t.members else {}
+            score, graded = grades.team_score(blocks, book["scores"], t.name)
+            teams.append({
+                "name": t.name, "title": f"{t.name} · {t.company}" if t.company and t.company != t.name else t.name,
+                "score": score, "graded": graded, "stale": stale,
+                "blocks": {b["id"]: book["scores"].get(b["id"], {}).get(t.name) for b in blocks},
+                "members": [{"id": u, "name": names.get(u) or f"（还没登录过的学生 {u}）", "share": shares[u],
+                             "score": grades.personal_score(score, shares[u], len(t.members))} for u in t.members]})
+        return {"teams": teams, "blocks": [{k: b[k] for k in ("id", "name", "lesson", "weight")} for b in blocks],
+                "rule": {"strength": grades.STRENGTH, "lowest": grades.LOWEST, "highest": grades.HIGHEST},
+                "locked": game.archived_at is not None}
+
+    def set_shares(self, game_id: int, ctx: Context, team: str, shares: dict[int, float]) -> None:
+        """老师定一个组的贡献比例。课上完之后也能改，归档了就不能改。每次改都留记录，以最后一次为准。"""
+        with self._sessions.begin() as db:
+            game, ctx = self._load(db, game_id, ctx, lock=True)
+            self._require_teacher(ctx)
+            if game.archived_at is not None:
+                raise GameError("这一局已经归档")
+            target = db.scalar(select(Team).where(Team.game_id == game.id, Team.name == team))
+            if target is None or target.npc:
+                raise GameError("没有这个组，或者这是系统对手")
+            try:
+                shares = grades.check_shares(shares, list(db.scalars(select(TeamMember.user_id).where(TeamMember.team_id == target.id))))
+            except ValueError as exc:
+                raise GameError(str(exc)) from exc
+            db.add(GameEvent(game_id=game.id, kind="shares", stage=game.stage or "", user_id=ctx.user_id,
+                             payload={"team": team, "shares": {str(k): v for k, v in shares.items()}}))
 
     def record(self, game_id: int, ctx: Context, payload: dict) -> None:
         """老师录入现场发生的事（如举牌结果）。录错了再录一次，由课程插件决定怎么取舍。"""
